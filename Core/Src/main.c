@@ -139,6 +139,7 @@ bool dctoBits[4] = { false, false, false, false }; //!< Discharge time value // 
 float voltages[TOTAL_IC][12]; // holds the converted voltages of each cell for each BMS slave (testing)
 float temperatures[TOTAL_IC][16]; // holds the received aux voltage analog value for each BMS slave (testing)
 uint16_t proteklo_vrijeme_ms;
+uint16_t proteklo_vrijeme2_ms;
 uint16_t protekli_t[16];
 uint16_t z1[16], z2[16], z3[16];
 
@@ -155,7 +156,7 @@ uint16_t timeIT10 = 0, timeIT100 = 0, timeIT1K = 0, tim6counter = 0, tim7counter
 
 // FLAGS
 bool flag10Hz = false, flag100Hz = false; // triggred byt TIM2 and TIM3 respectively
-bool flagReadCellVoltages = false, flagReadTemperatures = true; // triggered by TIM6, TIM7, TIM9, TIM11 respectively every 12.5ms
+bool flagReadCellVoltages = true, flagReadTemperatures = true; // triggered by TIM6, TIM7, TIM9, TIM11 respectively every 12.5ms
 bool flagErrorCheck = true; // triggered by TIM11 (every 50ms)
 /* USER CODE END PV */
 
@@ -288,7 +289,7 @@ int main(void)
 
         // TIM6 (5Hz)
         if (flagReadCellVoltages) {
-            flagReadCellVoltages = false;
+            flagReadCellVoltages = true;
             ReadVoltages();
         }
         // TIM7 (5Hz)
@@ -982,26 +983,31 @@ void errorCounterInit()
 
 void ReadVoltages()
 {
-    wakeup_sleep(BROADCAST_COMMAND);
-    wakeup_idle(BROADCAST_COMMAND);
-    LTC6811_adcv(MD_7KHZ_3KHZ, DCP_DISABLED, CELL_CH_ALL, BROADCAST_ALL_SLAVES); // broadcast slave read ADC
-    HAL_Delay(10);
-    wakeup_idle(BROADCAST_COMMAND);
+	uint16_t svx, kvx;
 
-    uint8_t cell_number = 9;
-    for (int cic = 0; cic < TOTAL_IC; cic++) {
-        if ((cic + 1) % 2 != 0)
-            cell_number = 10;
-        else
-            cell_number = 9;
+	svx = HAL_GetTick();
+	wakeup_sleep(BROADCAST_COMMAND);
+	wakeup_idle(BROADCAST_COMMAND);
+	LTC6811_adcv(MD_7KHZ_3KHZ, DCP_DISABLED, CELL_CH_ALL, BROADCAST_ALL_SLAVES); // broadcast slave read ADC
+	LTC6811_pollAdc();
+	wakeup_idle(BROADCAST_COMMAND);
 
-        LTC6811_rdcv(CELL_CH_ALL, UNICAST_COMMAND, bms_ic, cic);
+	for (int cic = 0; cic < TOTAL_IC; cic++) {
+		LTC6811_rdcv(CELL_CH_ALL, UNICAST_COMMAND, bms_ic, cic);
 
-        HAL_Delay(10);
+		LTC6811_pollAdc();
 
-        for (int cell = 0; cell < cell_number; cell++)
-            voltages[cic][cell] = bms_ic[cic].cells.c_codes[cell] * 0.0001;
-    }
+		uint8_t cell_number = (cic % 2 == 0) ? 10 : 9;
+
+		// c_codes[5] is always ~0V (C5=C6 shorted), so skip it.
+		// c_codes[0-4] -> voltages[0-4], c_codes[6..] -> voltages[5..]
+		for (int cell = 0; cell < 5; cell++)
+			voltages[cic][cell] = bms_ic[cic].cells.c_codes[cell] * 0.0001;
+		for (int cell = 5; cell < cell_number; cell++)
+			voltages[cic][cell] = bms_ic[cic].cells.c_codes[cell + 1] * 0.0001;
+	}
+	kvx = HAL_GetTick();
+	proteklo_vrijeme2_ms = kvx - svx;
 }
 
 void ReadAllTemps(int x)
@@ -1252,45 +1258,41 @@ void ReadAllTemps(int x)
 	case 6:
 
 		uint16_t sv,kv;
-		int idmapx[2]={0,7};
 
 		sv = HAL_GetTick();
 
-		for (int sensor = 0; sensor < 16; sensor++) {
+		for (int sensor = 0; sensor < 16; sensor++)
+		  {
+		    uint8_t data = 1u << (sensor % 8);
+		    uint8_t addr = (sensor < 8) ? MUX1_ADDR : MUX2_ADDR;
+		    int tempIndex = sensor;
 
-			uint8_t data = 1u << (sensor % 8);
-			uint8_t addr = (sensor < 8) ? MUX1_ADDR : MUX2_ADDR;
-			int tempIndex = sensor;
+		    // Formiraj tx_data prema ICOM/FCOM protokolu
+		    uint8_t addr_hi = (addr >> 4) & 0x0F;
+		    uint8_t addr_lo = (addr << 4) & 0xF0;
+		    uint8_t data_hi = (data >> 4) & 0x0F;
+		    uint8_t data_lo = (data << 4) & 0xF0;
 
-			// Formiraj tx_data prema ICOM/FCOM protokolu
-			uint8_t addr_hi = (addr >> 4) & 0x0F;
-			uint8_t addr_lo = (addr << 4) & 0xF0;
-			uint8_t data_hi = (data >> 4) & 0x0F;
-			uint8_t data_lo = (data << 4) & 0xF0;
+		    bms_ic[0].com.tx_data[0] = LTC_ICOM_START | addr_hi;
+		    bms_ic[0].com.tx_data[1] = LTC_FCOM_MASTER_NACK | addr_lo;
+		    bms_ic[0].com.tx_data[2] = LTC_ICOM_BLANK | data_hi;
+		    bms_ic[0].com.tx_data[3] = LTC_FCOM_MASTER_NACK_STOP | data_lo;
+		    bms_ic[0].com.tx_data[4] = LTC_ICOM_NO_TRANSMIT;
+		    bms_ic[0].com.tx_data[5] = 0x00;
 
+		    LTC6811_wrcomm(BROADCAST_COMMAND, bms_ic, BROADCAST_ALL_SLAVES);
+		    LTC6811_stcomm();
 
-            bms_ic[0].com.tx_data[0] = LTC_ICOM_START | addr_hi;
-            bms_ic[0].com.tx_data[1] = LTC_FCOM_MASTER_NACK | addr_lo;
-            bms_ic[0].com.tx_data[2] = LTC_ICOM_BLANK | data_hi;
-            bms_ic[0].com.tx_data[3] = LTC_FCOM_MASTER_NACK_STOP | data_lo;
-            bms_ic[0].com.tx_data[4] = LTC_ICOM_NO_TRANSMIT;
-            bms_ic[0].com.tx_data[5] = 0x00;
+		    wakeup_idle(BROADCAST_COMMAND);
+		    LTC6811_adax(MD_27KHZ_14KHZ, AUX_CH_ALL, BROADCAST_ALL_SLAVES);
 
-            LTC6811_wrcomm(BROADCAST_COMMAND, bms_ic, BROADCAST_ALL_SLAVES);
-			LTC6811_stcomm();
-
-			wakeup_idle(BROADCAST_COMMAND);
-			LTC6811_adax(MD_27KHZ_14KHZ, AUX_CH_ALL, BROADCAST_ALL_SLAVES);
-
-
-			for (int i = 0; i < 2; i++) {
-				int id = idmapx[i];
-				wakeup_idle(BROADCAST_COMMAND);
-				LTC6811_rdaux(AUX_CH_GPIO1, UNICAST_COMMAND, bms_ic, id);
-				float ctemps = ntc_temperature(bms_ic[id].aux.a_codes[2] * 0.0001);
-				temperatures[id][tempIndex] = ctemps;
-			}
-		}
+		    for (int id = 0; id < TOTAL_IC; id++)
+		    {
+		      wakeup_idle(BROADCAST_COMMAND);
+		      LTC6811_rdaux(AUX_CH_GPIO1, UNICAST_COMMAND, bms_ic, id);
+		      temperatures[id][tempIndex] = ntc_temperature(bms_ic[id].aux.a_codes[2]*0.0001f);
+		    }
+		  }
 		kv = HAL_GetTick();
 		proteklo_vrijeme_ms = kv - sv;
 		break;
